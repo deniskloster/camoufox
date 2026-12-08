@@ -102,3 +102,14 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$EXPECT" = "PASS" ]; then [ "$pass" -eq 10 ]; else [ "$reset_only" -eq 10 ]; fi
+
+      - name: Measure a 200 reset after its headers (no verdict)
+        run: |
+          CAMOUFOX_EXECUTABLE_PATH="$RUNNER_TEMP/camoufox/camoufox-bin" \
+            xvfb-run -a python .github/engine-check/probe.py 2> probe.err | tee probe.txt || { tail -n 30 probe.err; exit 1; }
+          {
+            echo "### ${{ matrix.build.name }}: a 200 reset after its headers"
+            echo '```'
+            grep -E '^  ' probe.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
