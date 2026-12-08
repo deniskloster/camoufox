@@ -66,27 +66,39 @@ jobs:
           python -m pip install --quiet camoufox==0.5.8 playwright==1.62.0
           sudo env "PATH=$PATH" python -m playwright install-deps firefox
 
-      - name: Run the guard
+      - name: Run the guard ten times
         run: |
-          set +e
-          CAMOUFOX_EXECUTABLE_PATH="$RUNNER_TEMP/camoufox/camoufox-bin" \
-            xvfb-run -a python browser/tests/playwright/patches/http2-reset-after-headers.py > guard.txt 2> guard.err
-          code=$?
-          set -e
+          pass=0; reset_only=0; other=0
+          for i in $(seq 10); do
+            set +e
+            CAMOUFOX_EXECUTABLE_PATH="$RUNNER_TEMP/camoufox/camoufox-bin" \
+              xvfb-run -a python browser/tests/playwright/patches/http2-reset-after-headers.py > guard.txt 2> guard.err
+            code=$?
+            set -e
+            verdict="$(tail -n 1 guard.txt)"
+            wrong="$(grep -c -- '<-- wrong' guard.txt || true)"
+            if [ "$code" -eq 0 ] && [ "$verdict" = "PASS" ] && [ "$wrong" -eq 0 ]; then
+              pass=$((pass + 1))
+            elif [ "$code" -eq 1 ] && [ "$verdict" = "FAIL" ] && [ "$wrong" -eq 1 ] \
+                && grep -q -- '302, then RST_STREAM(NO_ERROR): .*<-- wrong' guard.txt; then
+              # The one wrong line is the reset case: everything else behaves the same in both builds.
+              reset_only=$((reset_only + 1))
+            else
+              other=$((other + 1))
+              echo "::group::run $i: neither a pass nor a failure of the reset case alone (exit $code)"
+              cat guard.txt
+              tail -n 30 guard.err
+              echo "::endgroup::"
+            fi
+          done
+          echo "the last run:"
           cat guard.txt
-          tail -n 20 guard.err
-          verdict="$(tail -n 1 guard.txt)"
-          wrong="$(grep -c -- '<-- wrong' guard.txt || true)"
+          echo "passed: $pass, failed the reset case alone: $reset_only, anything else: $other; expected: $EXPECT"
           {
-            echo "### ${{ matrix.build.name }} (x86_64): ${verdict}, expected ${EXPECT}"
+            echo "### ${{ matrix.build.name }} (x86_64), ten runs, expected ${EXPECT}"
+            echo "passed: $pass, failed the reset case alone: $reset_only, anything else: $other"
             echo '```'
-            grep -E '^(  |PASS|FAIL)' guard.txt
+            grep -E '^(  |PASS|FAIL)' guard.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$EXPECT" = "PASS" ]; then
-            [ "$code" -eq 0 ] && [ "$verdict" = "PASS" ] && [ "$wrong" -eq 0 ]
-          else
-            # The one wrong line is the reset case: everything else behaves the same in both builds.
-            [ "$code" -eq 1 ] && [ "$verdict" = "FAIL" ] && [ "$wrong" -eq 1 ] \
-              && grep -q -- '302, then RST_STREAM(NO_ERROR): .*<-- wrong' guard.txt
-          fi
+          if [ "$EXPECT" = "PASS" ]; then [ "$pass" -eq 10 ]; else [ "$reset_only" -eq 10 ]; fi
