@@ -62,7 +62,7 @@ def main():
     pages = http.server.ThreadingHTTPServer(("127.0.0.1", 0), g.Pages)
     threading.Thread(target=pages.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{pages.server_port}"
-    servers = {case: g.ResetServer(tls, lambda block, frames=frames: frames, f"{base}/landed")
+    servers = {case: g.ResetServer(tls, lambda found, ok, frames=frames: frames, f"{base}/landed")
                for case, frames in CASES.items()}
 
     with Camoufox(**g.launch_kwargs(i_know_what_im_doing=True)) as browser:
