@@ -12,6 +12,7 @@ on:
     branches: ["engine-check"]
     paths:
       - ".github/workflows/engine-check.yml"
+      - ".github/engine-check/**"
       - "browser/tests/playwright/patches/http2-reset-after-headers.py"
   workflow_dispatch:
 

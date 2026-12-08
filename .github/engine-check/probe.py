@@ -37,6 +37,14 @@ CASES = {
         (g.HEADERS, g.END_HEADERS, OK + HTML + LENGTH), (g.DATA, 0, b"<p>ten</p>"), RESET],
     "200, content-length 100, RST_STREAM(CANCEL)": [
         (g.HEADERS, g.END_HEADERS, OK + HTML + LENGTH), (g.RST_STREAM, 0, struct.pack(">I", g.CANCEL))],
+    # The same headers with the stream ended as HTTP/2 ends it: what the reset cases are to be compared with.
+    "200, no length, END_STREAM": [(g.HEADERS, g.END_HEADERS | g.END_STREAM, OK + HTML)],
+    "200, content-length 100, END_STREAM": [(g.HEADERS, g.END_HEADERS | g.END_STREAM, OK + HTML + LENGTH)],
+    "200, content-length 100, gzip, END_STREAM": [(g.HEADERS, g.END_HEADERS | g.END_STREAM, OK + HTML + LENGTH + GZIP)],
+    "200, content-length 100, empty DATA with END_STREAM": [
+        (g.HEADERS, g.END_HEADERS, OK + HTML + LENGTH), (g.DATA, g.END_STREAM, b"")],
+    "200, content-length 100, 10 bytes of DATA with END_STREAM": [
+        (g.HEADERS, g.END_HEADERS, OK + HTML + LENGTH), (g.DATA, g.END_STREAM, b"<p>ten</p>")],
 }
 
 
