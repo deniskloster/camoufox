@@ -1,0 +1,202 @@
+name: Engine build
+
+# Builds this branch's browser for Linux and publishes the two archives as a
+# prerelease of this repository. The branch is upstream's sources at
+# BROWSER_TAG plus browser/patches/http2-rst-no-error-after-headers.patch; the
+# build job's steps are release.yml's build-browser steps at that tag, for
+# Linux only and without the release train around them.
+
+on:
+  push:
+    branches: ["h2-rst-after-headers-158.0-beta.40"]
+    paths:
+      - "browser/**"
+      - ".github/workflows/engine-build.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: engine-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # The upstream release these sources are, and the number the build takes.
+  BROWSER_TAG: v158.0-beta.40
+  # This repository's own release of that build.
+  RELEASE_TAG: h2rst-158.0-beta.40-1
+
+jobs:
+  build:
+    name: Build (linux ${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    env:
+      BUILD_TARGET: linux,${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+
+    steps:
+      - name: Maximize build space
+        uses: AdityaGarg8/remove-unwanted-software@8831c82abf29b34eb2caac48d5f999ecfc0d8eef # v4.1
+        with:
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+          remove-docker-images: "true"
+          remove-cached-tools: "true"
+          remove-swapfile: "true"
+          verbose: "false"
+
+      - name: Remove unwanted tools
+        # Originally from here: https://github.com/AdityaGarg8/remove-unwanted-software/blob/master/action.yml
+        run: |
+          sudo apt-get remove -y '^aspnetcore-.*' > /dev/null
+          sudo apt-get remove -y '^dotnet-.*' > /dev/null
+          sudo apt-get remove -y '^llvm-.*' > /dev/null
+          sudo apt-get remove -y 'php.*' > /dev/null
+          sudo apt-get remove -y '^mongodb-.*' > /dev/null
+          sudo apt-get remove -y '^mysql-.*' > /dev/null
+          sudo apt-get remove -y azure-cli google-chrome-stable firefox ${POWERSHELL} mono-devel libgl1-mesa-dri --fix-missing > /dev/null
+          if [[ (${CODENAME} = focal) || (${CODENAME} = jammy) ]]; then
+            sudo apt-get remove -y google-cloud-sdk --fix-missing > /dev/null
+            sudo apt-get remove -y google-cloud-cli --fix-missing > /dev/null
+          fi
+          sudo apt-get autoremove -y > /dev/null
+          sudo apt-get clean > /dev/null
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Name this release
+        # The tested commit's upstream.sh names the floor its number was taken
+        # from; the build takes the number itself from the tag.
+        run: python3 -m ci.release set-build --tag "${{ env.BROWSER_TAG }}"
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up LLVM
+        run: |
+          wget https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 18
+          sudo apt-get install -y lld-18 clang-18
+          if [ "${{ matrix.arch }}" != "x86_64" ]; then
+            sudo apt-get install -y libc6-i386 lib32gcc-s1 lib32stdc++6 gcc-multilib g++-multilib
+          fi
+          sudo update-alternatives --install /usr/bin/ld.lld ld.lld /usr/bin/ld.lld-18 100
+
+      - name: Check disk space
+        run: df -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          # ccache: the mozconfig enables --with-ccache, but the runner image no
+          # longer ships it, so configure fails with "Cannot find ccache".
+          # fontconfig: browser/scripts/verify-fonts.py resolves every reportable family
+          # through fc-list/fc-match, so the bundle is checked with the same tool
+          # the browser uses rather than assumed correct.
+          sudo apt-get install -y msitools p7zip-full aria2 ccache fontconfig
+
+      - name: Fetch the font bundle
+        # The bundle is a release asset, not repo content (~2.16 GB extracted,
+        # 843 MB as .tar.xz -- see browser/scripts/fetch-fonts.py). Without this
+        # the package would ship with NO fonts while
+        # python/src/camoufox/fonts.json still reports hundreds of families,
+        # which is a reverse leak in the shipped browser. After the dependency
+        # install, so the download uses aria2c's parallel connections rather
+        # than the curl fallback.
+        working-directory: browser
+        run: make fonts-extract
+
+      - name: Verify the font bundle matches the manifest
+        # Full run, not --quick: this is the release path, and the one invariant
+        # that cannot be recovered after publishing is a family fonts.json
+        # reports that the packaged fontconfig cannot resolve.
+        # It checks the launcher's own font draws, so it needs the camoufox
+        # package and its dependencies.
+        working-directory: browser
+        run: |
+          python3 -m pip install -e ../python
+          python3 scripts/verify-fonts.py
+
+      - name: Prepare the source tree
+        # setup-minimal (which fetches the tarball) -> dir -> mozbootstrap, with
+        # the two network-bound steps retried on transient failures, exactly as
+        # the tests.yml build job does. multibuild.py then finds _READY and
+        # builds without re-patching.
+        run: python3 -m ci.run_prepare
+
+      - name: Create swap space
+        run: |
+          sudo fallocate -l 24G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          df -h /
+
+      - name: Build
+        env:
+          # Cap Rust parallelism to lower peak memory (avoids OOM/SIGTERM).
+          # Tune to taste: higher = faster but more RAM.
+          CARGO_BUILD_JOBS: "1"
+        working-directory: browser
+        run: python3 ./multibuild.py --target linux --arch ${{ matrix.arch }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CamoufoxBuilds-linux-${{ matrix.arch }}
+          path: browser/dist/*
+
+  publish:
+    name: Publish the archives
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Digests
+        working-directory: dist
+        run: |
+          ls -la
+          sha256sum camoufox-*.zip | tee SHA256SUMS
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          {
+            echo "Camoufox ${BROWSER_TAG} built from \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}:"
+            echo "upstream's sources at that tag plus \`browser/patches/http2-rst-no-error-after-headers.patch\`"
+            echo "(an HTTP/2 stream the server resets with NO_ERROR after its response headers ends as an empty"
+            echo "response, as in Chromium, and a redirect answered that way is followed). Linux x86_64 and arm64."
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > notes.md
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" camoufox-*.zip SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" camoufox-*.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --prerelease --title "Camoufox ${BROWSER_TAG} + HTTP/2 reset fix" \
+              --notes-file notes.md
+          fi
